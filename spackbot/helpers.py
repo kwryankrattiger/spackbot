@@ -231,6 +231,30 @@ async def delete(url, headers):
             return await response.json()
 
 
+async def gitlab_request(method, url, *, params=None, data=None):
+    """
+    Make a one-off authenticated request to the GitLab API.
+
+    Unlike get/post/delete above, this returns the HTTP status code along
+    with the decoded body so callers can react to specific failures.
+
+    Returns:
+        (status, body) where body is the decoded JSON response, the raw text
+        if the response was not JSON, or None if there was no content.
+    """
+    headers = {"PRIVATE-TOKEN": os.environ.get("GITLAB_TOKEN", "")}
+    async with aiohttp.ClientSession() as session:
+        async with session.request(
+            method, url, headers=headers, params=params, json=data
+        ) as response:
+            text = await response.text()
+            try:
+                body = json.loads(text) if text else None
+            except json.JSONDecodeError:
+                body = text
+            return response.status, body
+
+
 def synchronous_http_request(url, data=None, token=None):
     """
     Makes synchronous http request to the provided url, using the token for

@@ -1,4 +1,6 @@
 from .gitlab import (  # noqa
+    cancel_grant_deferral,
+    grant_pipeline,
     run_pipeline,
     run_pipeline_rebuild_all,
     close_pr_gitlab_branch,

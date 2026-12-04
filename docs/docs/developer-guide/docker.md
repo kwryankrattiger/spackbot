@@ -11,6 +11,19 @@ To deploy this, you'll need several environment variables set:
 * `GITHUB_APP_IDENTIFIER`: ID of the app on GitHub.
 * `GITHUB_APP_REQUESTER`: Account the app appears as.
 * `GITLAB_TOKEN`: GitLab API token
+* `GITLAB_SYNC_USER`: (optional, default `spackbot`) username paired with
+  `GITLAB_TOKEN` when `grant pipeline` pushes PR branches to GitLab over HTTPS.
+  The token needs `api` and `write_repository` scopes. That user must be able
+  to force-push two kinds of branch: the synced PR branches
+  (`<fork owner>/<repo>/<branch>/<PR number>`) and the per-PR pinned base
+  branches (`pr-base/<PR number>/<target branch>`). Don't cover them with a
+  protected-branch rule that blocks this.
+* `GRANT_DEFER_COOLDOWN_SECONDS`: (optional, default `1800`) how long a deferred
+  `grant pipeline` request waits before it is retried. A grant is deferred when
+  the PR is based on a target-branch commit newer than the latest finished
+  GitLab pipeline on that branch.
+* `GRANT_DEFER_POLL_SECONDS`: (optional, default `60`) how often the spackbot
+  server checks the deferral queue for grants that are due.
 * `GITHUB_WEBHOOK_SECRET`: Secret for webhooks, set when you configured the
   GitHub app.
 

@@ -3,7 +3,9 @@
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
+import hashlib
 import os
+import struct
 import urllib.parse
 
 import aiohttp
@@ -19,6 +21,7 @@ from redis import Redis
 from rq import get_current_job, Queue
 
 import spackbot.comments as comments
+import spackbot.grant_deferral as grant_deferral
 import spackbot.helpers as helpers
 from .auth import REQUESTER
 
@@ -35,6 +38,13 @@ WORKER_JOB_TIMEOUT = int(os.environ.get("WORKER_JOB_TIMEOUT", "21600"))
 
 # We can only make the pipeline request with a GITLAB TOKEN
 GITLAB_TOKEN = os.environ.get("GITLAB_TOKEN")
+
+# Username paired with GITLAB_TOKEN for git smart-HTTP pushes to GitLab
+GITLAB_SYNC_USER = os.environ.get("GITLAB_SYNC_USER", "spackbot")
+
+# GitLab branches that "grant pipeline" pins as MR bases:
+# pr-base/<pr number>/<target branch>
+PINNED_BASE_PREFIX = "pr-base/"
 
 redis = Redis(host=REDIS_HOST, port=REDIS_PORT)
 
@@ -259,6 +269,371 @@ async def run_pipeline_task(event):
             logger.info(result)
             msg = "I had a problem triggering the pipeline."
             await gh.post(comments_url, {}, data={"body": msg})
+
+
+def report_grant_pipeline_failure(job, connection, type, value, traceback):
+    user_msg = comments.format_error_message(
+        "I encountered an error attempting to grant the pipeline.",
+        type,
+        value,
+        traceback,
+    )
+    post_failure_message(job, user_msg)
+
+
+def _gitlab_error_msg(msg, status, body):
+    return comments.format_generic_details_msg(
+        msg, f"GitLab responded with status {status}: {body}"
+    )
+
+
+def pinned_base_branch(pr_number, target):
+    """
+    GitLab branch a PR's merge request targets, pinned to a target-branch
+    commit with a finished pipeline.
+
+    It can't be ``<target>/...``: git won't allow ``develop/1234`` next to an
+    existing ``develop`` branch.
+    """
+    return f"{PINNED_BASE_PREFIX}{pr_number}/{target}"
+
+
+def _empty_packfile():
+    """A valid git packfile with no objects (for ref-only updates)."""
+    header = b"PACK" + struct.pack(">II", 2, 0)
+    return header + hashlib.sha1(header).digest()
+
+
+async def point_gitlab_branch(dest_url, branch, sha):
+    """
+    Create or move ``refs/heads/<branch>`` on GitLab to ``sha``, a commit
+    GitLab already has. This is a ref-only push, so no objects are sent.
+
+    If the update is rejected but the branch already points at ``sha`` (a
+    concurrent grant got there first), that counts as success.
+
+    Returns True if the ref was changed, False if it was already at ``sha``.
+    """
+    from repligit.asyncio import ls_remote, send_pack
+    from repligit.exceptions import RepligitError
+
+    auth = {"username": GITLAB_SYNC_USER, "password": GITLAB_TOKEN}
+    ref = f"refs/heads/{branch}"
+
+    gl_refs = await ls_remote(dest_url, **auth)
+    from_sha = gl_refs.get(ref, "0" * 40)
+    if from_sha == sha:
+        return False
+
+    try:
+        await send_pack(dest_url, ref, from_sha, sha, _empty_packfile(), **auth)
+    except RepligitError:
+        if (await ls_remote(dest_url, **auth)).get(ref) == sha:
+            return False
+        raise
+    return True
+
+
+async def has_write_access(gh, repo_api_url, user):
+    """
+    Return True if ``user`` has write (or maintain/admin) permission on the
+    repository at ``repo_api_url`` (e.g. https://api.github.com/repos/spack/spack).
+
+    The plain collaborators check also matches read-only org members, so ask
+    for the user's effective permission level instead.
+    """
+    result = await helpers.found(
+        gh.getitem(f"{repo_api_url}/collaborators/{user}/permission")
+    )
+    if not isinstance(result, dict):
+        return False
+    # "maintain" is reported as permission "write"; role_name carries the detail
+    return result.get("permission") in ("admin", "write")
+
+
+async def pr_fork_point(gh, repo_api_url, target, head_sha):
+    """The commit of ``target`` that the PR head is based on (their merge base)."""
+    cmp = await gh.getitem(
+        f"{repo_api_url}/compare/{target}...{head_sha}", {"per_page": 1}
+    )
+    return cmp["merge_base_commit"]["sha"]
+
+
+async def is_ancestor(gh, repo_api_url, ancestor_sha, sha):
+    """True if ``ancestor_sha`` is ``sha`` or one of its ancestors."""
+    if ancestor_sha == sha:
+        return True
+    cmp = await gh.getitem(
+        f"{repo_api_url}/compare/{ancestor_sha}...{sha}", {"per_page": 1}
+    )
+    return cmp["status"] in ("ahead", "identical")
+
+
+async def sync_branch_to_gitlab(src_url, dest_url, branch, sha):
+    """
+    Push ``sha`` from ``src_url`` to ``refs/heads/<branch>`` on ``dest_url``
+    using repligit (pure git smart-HTTP, no local clone).
+
+    Returns True if a push was performed, False if GitLab was already up to date.
+    """
+    # Lazy import: repligit requires python >= 3.10 and is only installed in
+    # the worker image, while the web server imports this module to enqueue.
+    from repligit.asyncio import fetch_pack, ls_remote, send_pack
+
+    auth = {"username": GITLAB_SYNC_USER, "password": GITLAB_TOKEN}
+    ref = f"refs/heads/{branch}"
+
+    gl_refs = await ls_remote(dest_url, **auth)
+    from_sha = gl_refs.get(ref, "0" * 40)
+    if from_sha == sha:
+        return False
+
+    packfile = await fetch_pack(src_url, sha, set(gl_refs.values()))
+    if packfile is None:
+        raise RuntimeError(f"Unrecognized response fetching {sha} from {src_url}")
+
+    await send_pack(dest_url, ref, from_sha, sha, packfile, **auth)
+    return True
+
+
+async def grant_pipeline_task(event):
+    """
+    Grant a GitLab pipeline for a GitHub PR:
+
+    1. Find the latest finished pipeline on the PR's target branch. If the PR
+       forked from the target branch after that pipeline's commit (or there is
+       no finished pipeline), there is nothing pinnable to target yet: report
+       the deferral to the main process via ``grant_deferral.defer``, comment
+       once per grant command, and return "deferred".
+    2. Create or move this PR's pinned base branch
+       ``pr-base/<pr number>/<target branch>`` to the pipeline's commit.
+    3. Sync the PR head (without a merge commit) to the GitLab branch
+       ``<head repo full name>/<head branch>/<pr number>``.
+    4. Open (or retarget) a GitLab merge request from the synced branch into
+       the pinned base branch, starting a pipeline if nothing else did.
+    """
+    from repligit.exceptions import RepligitError
+
+    job = get_current_job()
+    token = job.meta["token"]
+    event_project = event.data["repository"]["name"]
+    project = helpers.PROJECTS[event_project]
+    gl_api = project.gitlab_project_url
+
+    async with aiohttp.ClientSession() as session:
+        gh = gh_aiohttp.GitHubAPI(session, REQUESTER, oauth_token=token)
+        comments_url = event.data["issue"]["comments_url"]
+
+        async def reply(msg):
+            await gh.post(comments_url, {}, data={"body": msg})
+
+        if not GITLAB_TOKEN:
+            await reply(
+                "I'm not able to grant a pipeline now because I don't have authentication."
+            )
+            return
+
+        pr_url = event.data["issue"]["pull_request"]["url"]
+        pr = await gh.getitem(pr_url)
+
+        # Only users with write access to the PR's *target* (base) repository may
+        # grant pipelines. Never consult the head (source) repo: a fork author
+        # always has write access to their own fork.
+        sender = event.data["sender"]["login"]
+        base_repo_url = pr["base"]["repo"]["url"]
+        if not await has_write_access(gh, base_repo_url, sender):
+            logger.info(
+                f"grant pipeline denied for {sender} on {pr['base']['repo']['full_name']}"
+            )
+            await reply(
+                f"Sorry {sender}, I cannot do that for you. Only users with write can make this request!"
+            )
+            return
+
+        deferral_key = grant_deferral.key_for_event(event.data)
+        if pr["state"] != "open":
+            logger.info(f"PR {deferral_key} is {pr['state']}, not granting")
+            grant_deferral.clear(redis, deferral_key)
+            return
+
+        number = pr["number"]
+        head_sha = pr["head"]["sha"]
+        target = pr["base"]["ref"]
+        head_repo = pr["head"]["repo"]
+        # The head repo is None if the fork was deleted
+        head_repo_name = head_repo["full_name"] if head_repo else "unknown"
+        sync_branch = f"{head_repo_name}/{pr['head']['ref']}/{number}"
+
+        async def defer(reason):
+            """Report the deferral to the main process and tell the PR (once)."""
+            grant_deferral.defer(redis, event.data)
+            if not await grant_deferral.deferral_commented_since_last_grant(
+                gh, comments_url
+            ):
+                await reply(grant_deferral.deferral_message(reason))
+            return "deferred"
+
+        # Select the base from the latest finished target pipeline. This happens
+        # before any side effects so a deferred grant doesn't touch GitLab.
+        status, pipelines = await helpers.gitlab_request(
+            "GET",
+            f"{gl_api}/pipelines",
+            params={
+                "ref": target,
+                "scope": "finished",
+                "order_by": "id",
+                "sort": "desc",
+                "per_page": 1,
+            },
+        )
+        if status != 200:
+            await reply(
+                _gitlab_error_msg(
+                    "I couldn't grant the pipeline due to a GitLab error.",
+                    status,
+                    pipelines,
+                )
+            )
+            return
+        if not pipelines:
+            return await defer(
+                f"there is no finished pipeline on `{target}` in GitLab to use as a base."
+            )
+
+        base_pipeline = pipelines[0]
+        base_sha = base_pipeline["sha"]
+
+        # The PR can only target the pinned base if it forked from `target` at or
+        # before the pipeline's commit. Otherwise the merge would pull in target
+        # commits that no finished pipeline has covered yet.
+        fork_point = await pr_fork_point(gh, base_repo_url, target, head_sha)
+        if not await is_ancestor(gh, base_repo_url, fork_point, base_sha):
+            return await defer(
+                f"it is based on `{target}` at {fork_point[:7]}, which is newer than "
+                f"the latest finished `{target}` pipeline in GitLab "
+                f"([{base_pipeline['id']}]({base_pipeline.get('web_url', '')}) at {base_sha[:7]})."
+            )
+
+        status, gl_project = await helpers.gitlab_request("GET", gl_api)
+        if status != 200:
+            await reply(
+                _gitlab_error_msg(
+                    "I couldn't grant the pipeline due to a GitLab error.",
+                    status,
+                    gl_project,
+                )
+            )
+            return
+        dest_url = gl_project["http_url_to_repo"]
+
+        # Point this PR's pinned base branch at the pipeline commit. The name is
+        # stable per PR, so a later grant just moves it forward. This happens
+        # before the source push so the resulting MR pipeline uses the new base.
+        base_branch = pinned_base_branch(number, target)
+        try:
+            base_moved = await point_gitlab_branch(dest_url, base_branch, base_sha)
+        except (RepligitError, aiohttp.ClientError) as e:
+            logger.exception(f"Failed to point {base_branch} at {base_sha}")
+            await reply(
+                comments.format_generic_details_msg(
+                    f"I couldn't grant the pipeline: updating base branch `{base_branch}` failed due to a GitLab error.",
+                    f"{type(e).__name__}: {e}",
+                )
+            )
+            return
+        logger.info(
+            f"{'Moved' if base_moved else 'Already at'}: {base_branch} @ {base_sha}"
+        )
+
+        # Sync the PR head. Fetch from the base repo: GitHub keeps
+        # refs/pull/<N>/head there, so the head commit is available even when
+        # the fork is gone.
+        src_url = pr["base"]["repo"]["clone_url"]
+        try:
+            pushed = await sync_branch_to_gitlab(
+                src_url, dest_url, sync_branch, head_sha
+            )
+        except (RepligitError, aiohttp.ClientError) as e:
+            logger.exception(f"Failed to sync {sync_branch} to GitLab")
+            await reply(
+                comments.format_generic_details_msg(
+                    "I couldn't grant the pipeline because I could not sync the branch to GitLab.",
+                    f"{type(e).__name__}: {e}",
+                )
+            )
+            return
+        logger.info(
+            f"{'Pushed' if pushed else 'Already up to date'}: {sync_branch} @ {head_sha}"
+        )
+
+        # Open a merge request against the pinned base branch
+        description = (
+            f"Pipeline granted for {pr['html_url']} by @{sender} on GitHub.\n\n"
+            f"Base: `{target}` at pipeline {base_pipeline.get('web_url', base_pipeline['id'])}"
+        )
+        status, mr = await helpers.gitlab_request(
+            "POST",
+            f"{gl_api}/merge_requests",
+            data={
+                "source_branch": sync_branch,
+                "target_branch": base_branch,
+                "title": f"GitHub PR #{number}: {pr['title']}",
+                "description": description,
+                "remove_source_branch": False,
+            },
+        )
+        mr_existed = status == 409
+        if mr_existed:
+            # An open MR already exists for this source branch. Retarget it in
+            # case the PR's target branch changed since the last grant.
+            status, mrs = await helpers.gitlab_request(
+                "GET",
+                f"{gl_api}/merge_requests",
+                params={"source_branch": sync_branch, "state": "opened"},
+            )
+            if status == 200 and mrs:
+                status, mr = await helpers.gitlab_request(
+                    "PUT",
+                    f"{gl_api}/merge_requests/{mrs[0]['iid']}",
+                    data={"target_branch": base_branch, "description": description},
+                )
+            else:
+                mr = mrs
+
+        if status not in (200, 201):
+            await reply(
+                _gitlab_error_msg(
+                    "I couldn't grant the pipeline: opening the GitLab merge request failed.",
+                    status,
+                    mr,
+                )
+            )
+            return
+
+        # A new MR or a source push starts a pipeline on its own. For an existing
+        # MR with an unchanged source (e.g. only the base moved), start one
+        # explicitly so the grant always results in a run.
+        if mr_existed and not pushed:
+            status, body = await helpers.gitlab_request(
+                "POST", f"{gl_api}/merge_requests/{mr['iid']}/pipelines"
+            )
+            if status != 201:
+                await reply(
+                    _gitlab_error_msg(
+                        "I updated the merge request but couldn't start its pipeline.",
+                        status,
+                        body,
+                    )
+                )
+                return
+
+        # A user-issued grant may succeed while an older deferral is still queued
+        grant_deferral.clear(redis, deferral_key)
+        logger.info(f"Granted pipeline for PR #{number}: {mr['web_url']}")
+        await reply(
+            f"I've granted a pipeline for this PR in [this merge request]({mr['web_url']}), "
+            f"based on `{target}` at pipeline [{base_pipeline['id']}]({base_pipeline.get('web_url', '')})."
+        )
 
 
 async def fix_style_task(event):

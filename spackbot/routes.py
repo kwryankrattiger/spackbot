@@ -10,6 +10,7 @@ from gidgethub import sansio
 # View handler functions
 import spackbot.handlers as handlers
 import spackbot.comments as comments
+import spackbot.grant_deferral as grant_deferral
 import spackbot.helpers as helpers
 
 from gidgethub import routing
@@ -104,6 +105,16 @@ async def add_comments(event, gh, *args, session, **kwargs):
                 f'Ignoring request, "{event_project}" does not have pipelines enabled.'
             )
 
+    # @spackbot grant pipeline
+    elif grant_deferral.GRANT_COMMAND_RE.search(comment):
+        if event_project == "spack-packages" or event_project == "spack":
+            logger.info("Responding to request to grant pipeline...")
+            await handlers.grant_pipeline(event, gh, **kwargs)
+        else:
+            message = (
+                f'Ignoring request, "{event_project}" does not have pipelines enabled.'
+            )
+
     # @spackbot rebuild everything
     elif re.search(f"{helpers.botname} rebuild everything", comment, re.IGNORECASE):
         if event_project == "spack-packages" or event_project == "spack":
@@ -126,6 +137,8 @@ async def on_closed_pull_request(event, gh, *args, session, **kwargs):
     event_project = event.data["repository"]["name"]
     if not (event_project == "spack-packages" or event_project == "spack"):
         return
+
+    await handlers.cancel_grant_deferral(event, gh)
 
     await handlers.close_pr_gitlab_branch(event, gh)
 

@@ -71,7 +71,8 @@ Make sure to add these variables to your .env, specifically adding:
  - GITHUB_APP_IDENTIFIER is the "APP ID" at the top
  - GITHUB_APP_REQUESTER is your GitHub account
  - GITHUB_WEBHOOK_SECRET also needs to be added to your app.
- - GITLAB_TOKEN is a Gitlab API token to interact with the GitLab API to re-run pipelines there.
+ - GITLAB_TOKEN is a Gitlab API token to interact with the GitLab API to re-run pipelines there. `grant pipeline` also uses it to push PR branches, so it needs the `api` and `write_repository` scopes.
+ - GITLAB_SYNC_USER (optional, default `spackbot`) is the username paired with GITLAB_TOKEN for those pushes.
  - SPACKBOT_NAME: can be changed to alter the name of your robot. An `@` is recommended if you want to link pinging your bot with notifying some GitHub account.
 
 

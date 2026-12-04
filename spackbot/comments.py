@@ -111,6 +111,7 @@ You can interact with me in many ways!
 - `{helpers.botname} hello`: say hello and get a friendly response back!
 - `{helpers.botname} help` or `{helpers.botname} commands`: see this message
 - `{helpers.botname} run pipeline` or `{helpers.botname} re-run pipeline`: to request a new run of the GitLab CI pipeline
+- `{helpers.botname} grant pipeline`: (write access only) sync this PR to GitLab and open a merge request against the latest finished pipeline of the target branch.
 - `{helpers.botname} rebuild everything`: to run a pipeline rebuilding all specs from source.
 - `{helpers.botname} fix style` if you have write and would like me to run `spack style --fix` for you.
 - `{helpers.botname} maintainers` or `{helpers.botname} request review`: to look for and assign reviewers for the pull request.
