@@ -70,7 +70,16 @@ async def retry_deferred_grants():
     after an hour.
     """
     for data in grant_deferral.claim_due(worker_redis):
-        key = grant_deferral.key_for_event(data)
+        key = grant_deferral.entry_key_for(data)
+        if grant_deferral.is_protected_entry(data):
+            try:
+                token = await authenticate_installation(data["installation"]["id"])
+                await handlers.sync_protected_branch(data, token)
+            except Exception:
+                logger.exception(f"Failed to start protected branch sync {key}")
+                grant_deferral.defer_protected_sync(worker_redis, key)
+            continue
+
         try:
             token = await authenticate_installation(data["installation"]["id"])
             event = sansio.Event(
@@ -85,7 +94,7 @@ async def retry_deferred_grants():
             data["grant_retry_counter"] = retry_counter + 1
 
             # Retry the deferral if we haven't exceeded the max count
-            if retry_counter < MAX_DEFERRAL_RETRY:
+            if retry_counter < grant_deferral.MAX_DEFERRAL_RETRY:
                 grant_deferral.defer(worker_redis, data)
 
 

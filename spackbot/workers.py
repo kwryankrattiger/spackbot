@@ -11,6 +11,7 @@ import urllib.parse
 import aiohttp
 import boto3
 from datetime import datetime
+import gidgethub
 from gidgethub import aiohttp as gh_aiohttp
 import re
 
@@ -634,6 +635,123 @@ async def grant_pipeline_task(event):
             f"I've granted a pipeline for this PR in [this merge request]({mr['web_url']}), "
             f"based on `{target}` at pipeline [{base_pipeline['id']}]({base_pipeline.get('web_url', '')})."
         )
+
+
+# Pipeline statuses that mean a pipeline is still pending or running
+ACTIVE_PIPELINE_STATUSES = (
+    "created",
+    "waiting_for_resource",
+    "preparing",
+    "pending",
+    "running",
+)
+
+# Protected-branch syncs only move a ref and push new commits
+PROTECTED_SYNC_JOB_TIMEOUT = int(os.environ.get("PROTECTED_SYNC_JOB_TIMEOUT", 600))
+
+
+class GitLabError(Exception):
+    def __init__(self, what, status, body):
+        super().__init__(f"{what}: GitLab responded with status {status}: {body}")
+
+
+async def active_gitlab_pipeline(gl_api, ref):
+    """The newest pending or running pipeline on ``ref``, or None."""
+    for status in ACTIVE_PIPELINE_STATUSES:
+        code, pipelines = await helpers.gitlab_request(
+            "GET",
+            f"{gl_api}/pipelines",
+            params={"ref": ref, "status": status, "per_page": 1},
+        )
+        if code != 200:
+            raise GitLabError(f"listing {status} pipelines on {ref}", code, pipelines)
+        if pipelines:
+            return pipelines[0]
+    return None
+
+
+def report_protected_sync_failure(job, connection, type, value, traceback):
+    """Retry a crashed protected-branch sync after the cooldown."""
+    key = job.meta.get("deferral_key")
+    logger.error(f"Protected branch sync {key} failed: {type.__name__}: {value}")
+    if key:
+        grant_deferral.defer_protected_sync(redis, key)
+
+
+async def sync_protected_branch_task(data):
+    """
+    Sync a pushed commit of a protected GitHub branch to the same GitLab branch.
+
+    ``data`` is a queued entry from ``grant_deferral.protected_entry``; these
+    tasks are only enqueued by the main process from the deferral queue, which
+    runs at most one per branch at a time. The sync:
+
+    - is deferred (``grant_deferral.defer_protected_sync``) while GitLab has a
+      pending or running pipeline on the branch;
+    - is fast-forward only: the GitLab branch head must be an ancestor of the
+      commit, otherwise it is dropped with an error;
+    - never opens a merge request.
+
+    The entry is finished with ``grant_deferral.finish_protected_sync``, which
+    requeues it right away if a newer push arrived meanwhile.
+    """
+    repo = data["repository"]
+    branch = data["branch"]
+    sha = data["sha"]
+    key = grant_deferral.entry_key_for(data)
+    gl_api = helpers.PROJECTS[repo["name"]].gitlab_project_url
+
+    def finish(result):
+        if grant_deferral.finish_protected_sync(redis, key, sha):
+            logger.info(f"{key} was pushed again during the sync, requeued")
+        return result
+
+    if not GITLAB_TOKEN:
+        logger.error(f"Can't sync {key}: GITLAB_TOKEN is not set")
+        return finish("no-token")
+
+    active = await active_gitlab_pipeline(gl_api, branch)
+    if active:
+        logger.info(
+            f"Deferring sync of {key} @ {sha}: pipeline {active['id']} is {active['status']}"
+        )
+        grant_deferral.defer_protected_sync(redis, key)
+        return "deferred"
+
+    status, gl_project = await helpers.gitlab_request("GET", gl_api)
+    if status != 200:
+        raise GitLabError("reading the project", status, gl_project)
+    dest_url = gl_project["http_url_to_repo"]
+
+    from repligit.asyncio import ls_remote
+
+    gl_head = (
+        await ls_remote(dest_url, username=GITLAB_SYNC_USER, password=GITLAB_TOKEN)
+    ).get(f"refs/heads/{branch}")
+    if gl_head == sha:
+        logger.info(f"{key} is already at {sha} on GitLab")
+        return finish("up-to-date")
+
+    if gl_head:
+        token = get_current_job().meta["token"]
+        async with aiohttp.ClientSession() as session:
+            gh = gh_aiohttp.GitHubAPI(session, REQUESTER, oauth_token=token)
+            try:
+                fast_forward = await is_ancestor(gh, repo["url"], gl_head, sha)
+            except gidgethub.HTTPException as e:
+                # e.g. the GitLab head is a commit GitHub doesn't have
+                logger.warning(f"Comparing {gl_head}...{sha} failed: {e}")
+                fast_forward = False
+        if not fast_forward:
+            logger.error(
+                f"Not syncing {key}: GitLab head {gl_head} is not an ancestor of {sha} "
+                "(protected branches only fast-forward)"
+            )
+            return finish("not-fast-forward")
+
+    await sync_branch_to_gitlab(repo["clone_url"], dest_url, branch, sha)
+    logger.info(f"Synced {key}: {gl_head or '(new)'} -> {sha}")
+    return finish("synced")
 
 
 async def fix_style_task(event):

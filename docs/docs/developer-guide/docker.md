@@ -24,6 +24,14 @@ To deploy this, you'll need several environment variables set:
   GitLab pipeline on that branch.
 * `GRANT_DEFER_POLL_SECONDS`: (optional, default `60`) how often the spackbot
   server checks the deferral queue for grants that are due.
+* `PROTECTED_SYNC_LEASE_SECONDS`: (optional, default `3600`) a push to a
+  protected GitHub branch is synced to the same GitLab branch, one sync per
+  branch at a time. If a sync hasn't finished after this long (e.g. its worker
+  died), it is started again. Syncs wait while GitLab has a pending or running
+  pipeline on the branch, retrying every `GRANT_DEFER_COOLDOWN_SECONDS`, and
+  only fast-forward. The GitHub app must be subscribed to **push** events.
+* `PROTECTED_SYNC_JOB_TIMEOUT`: (optional, default `600`) worker timeout for
+  one protected-branch sync.
 * `GITHUB_WEBHOOK_SECRET`: Secret for webhooks, set when you configured the
   GitHub app.
 

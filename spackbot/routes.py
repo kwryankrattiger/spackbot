@@ -129,6 +129,18 @@ async def add_comments(event, gh, *args, session, **kwargs):
         await gh.post(event.data["issue"]["comments_url"], {}, data={"body": message})
 
 
+@router.register("push")
+async def on_push(event, gh, *args, session, **kwargs):
+    """
+    Queue a GitLab sync when a protected branch is pushed on GitHub
+    """
+    event_project = event.data["repository"]["name"]
+    if event_project not in helpers.PROJECTS:
+        return
+
+    await handlers.queue_protected_branch_sync(event, gh)
+
+
 @router.register("pull_request", action="closed")
 async def on_closed_pull_request(event, gh, *args, session, **kwargs):
     """

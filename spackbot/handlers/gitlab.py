@@ -9,10 +9,13 @@ import urllib.parse
 
 from spackbot.workers import (
     PINNED_BASE_PREFIX,
+    PROTECTED_SYNC_JOB_TIMEOUT,
     redis,
     grant_pipeline_task,
     run_pipeline_task,
+    sync_protected_branch_task,
     report_grant_pipeline_failure,
+    report_protected_sync_failure,
     report_pipeline_failure,
     get_queue,
     TASK_QUEUE_SHORT,
@@ -82,6 +85,41 @@ async def grant_pipeline(event, gh, **kwargs):
         on_failure=report_grant_pipeline_failure,
     )
     logger.info(f"Grant pipeline job enqueued: {scheduled_job.id}")
+
+
+async def queue_protected_branch_sync(event, gh):
+    """
+    A branch was pushed on GitHub: if it is protected, queue a sync of the new
+    head to GitLab. The main process runs it from the deferral queue.
+    """
+    payload = event.data
+    ref = payload["ref"]
+    if not ref.startswith("refs/heads/") or payload.get("deleted"):
+        return
+    branch = ref[len("refs/heads/") :]
+
+    repo_url = payload["repository"]["url"]
+    gh_branch = await gh.getitem(f"{repo_url}/branches/{urllib.parse.quote(branch)}")
+    if not gh_branch.get("protected"):
+        return
+
+    grant_deferral.queue_protected_sync(
+        redis, grant_deferral.protected_entry(payload, branch)
+    )
+
+
+async def sync_protected_branch(data, token):
+    """Enqueue a claimed protected-branch sync (called by the main process)."""
+    key = grant_deferral.entry_key_for(data)
+    task_q = get_queue(TASK_QUEUE_SHORT)
+    scheduled_job = task_q.enqueue(
+        sync_protected_branch_task,
+        data,
+        job_timeout=PROTECTED_SYNC_JOB_TIMEOUT,
+        meta={"token": token, "deferral_key": key},
+        on_failure=report_protected_sync_failure,
+    )
+    logger.info(f"Protected branch sync {key} enqueued: {scheduled_job.id}")
 
 
 async def cancel_grant_deferral(event, gh):

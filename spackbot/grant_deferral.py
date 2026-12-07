@@ -19,6 +19,14 @@ Storage (one entry per PR, so repeated requests never duplicate work):
 
 - ``SCHEDULE_KEY``: sorted set, member = ``<owner>/<repo>#<pr>``, score = due time
 - ``DATA_KEY``: hash, field = the same member, value = JSON of the event payload
+
+Protected branches share the same queue under the member
+``<owner>/<repo>@<branch>``. Every GitHub push is queued (never synced
+directly) by :func:`queue_protected_sync`, which overwrites the stored commit
+but leaves an existing schedule entry alone. While a sync is in flight its
+entry stays in the schedule as a lease (:func:`claim_due`), so at most one sync
+per protected branch runs at a time and pushes during it only update the
+stored commit, which :func:`finish_protected_sync` picks up afterwards.
 """
 
 import json
@@ -26,6 +34,8 @@ import os
 import re
 import time
 from typing import Iterator, List, Optional
+
+from redis.exceptions import WatchError
 
 import spackbot.helpers as helpers
 
@@ -41,6 +51,12 @@ MAX_DEFERRAL_RETRY = int(DEFERRAL_TTL / COOLDOWN_SECONDS) + 1
 
 #: How often the main process checks for due grants
 POLL_SECONDS = int(os.environ.get("GRANT_DEFER_POLL_SECONDS", 60))
+
+#: Marks a queued protected-branch sync (vs. a PR grant event payload)
+PROTECTED_KIND = "protected-branch"
+
+#: How long a claimed protected-branch sync may take before it is retried
+PROTECTED_LEASE_SECONDS = int(os.environ.get("PROTECTED_SYNC_LEASE_SECONDS", 60 * 60))
 
 #: Hidden marker identifying spackbot's deferral comments on a PR
 DEFERRAL_MARKER = "<!-- spackbot:grant-pipeline-deferred -->"
@@ -87,11 +103,13 @@ def clear(conn, key: str) -> None:
 
 def claim_due(conn, now: Optional[float] = None) -> Iterator[dict]:
     """
-    Main-process side: yield the event payload of every deferred grant whose
-    cooldown has expired, removing each from the queue.
+    Main-process side: yield the payload of every queued entry that is due.
 
     ZREM is the claim, so if several server replicas poll at once, only one of
-    them picks up each entry.
+    them picks up each entry. PR grants are removed from the queue. Protected
+    branch syncs go back in with a lease of ``PROTECTED_LEASE_SECONDS`` and
+    keep their data, so new pushes can't start a second sync of the same
+    branch; the worker finishes or re-defers the entry when it is done.
     """
     now = time.time() if now is None else now
     due: List[bytes] = conn.zrangebyscore(SCHEDULE_KEY, "-inf", now)
@@ -99,10 +117,98 @@ def claim_due(conn, now: Optional[float] = None) -> Iterator[dict]:
         if not conn.zrem(SCHEDULE_KEY, member):
             continue  # claimed by someone else
         raw = conn.hget(DATA_KEY, member)
-        conn.hdel(DATA_KEY, member)
         if raw is None:
             continue
-        yield json.loads(raw)
+        data = json.loads(raw)
+        if is_protected_entry(data):
+            conn.zadd(SCHEDULE_KEY, {member: now + PROTECTED_LEASE_SECONDS})
+        else:
+            conn.hdel(DATA_KEY, member)
+        yield data
+
+
+def protected_key(repo_full_name: str, branch: str) -> str:
+    return f"{repo_full_name}@{branch}"
+
+
+def is_protected_entry(data: dict) -> bool:
+    return data.get("kind") == PROTECTED_KIND
+
+
+def protected_entry(push_event_data: dict, branch: str) -> dict:
+    """The queued form of a push to a protected branch."""
+    repo = push_event_data["repository"]
+    return {
+        "kind": PROTECTED_KIND,
+        "installation": {"id": push_event_data["installation"]["id"]},
+        "repository": {
+            key: repo[key] for key in ("full_name", "name", "url", "clone_url")
+        },
+        "branch": branch,
+        "sha": push_event_data["after"],
+    }
+
+
+def entry_key_for(data: dict) -> str:
+    """Queue member for a claimed payload of either kind."""
+    if is_protected_entry(data):
+        return protected_key(data["repository"]["full_name"], data["branch"])
+    return key_for_event(data)
+
+
+def queue_protected_sync(conn, data: dict, now: Optional[float] = None) -> str:
+    """
+    Queue a protected-branch sync of the pushed commit.
+
+    The stored commit is always replaced (only the latest push matters), but
+    the schedule is only set if the branch isn't already in it: an entry that
+    is deferred or in flight keeps its time, which serializes syncs per branch.
+    """
+    now = time.time() if now is None else now
+    key = entry_key_for(data)
+    pipe = conn.pipeline()
+    pipe.hset(DATA_KEY, key, json.dumps(data))
+    pipe.zadd(SCHEDULE_KEY, {key: now}, nx=True)
+    pipe.execute()
+    logger.info(f"Queued protected branch sync for {key} @ {data['sha']}")
+    return key
+
+
+def defer_protected_sync(conn, key: str, now: Optional[float] = None) -> None:
+    """
+    Worker side: retry this branch after the cooldown (e.g. pipelines are
+    still running). The stored commit is left alone, since a newer push may
+    have replaced it in the meantime.
+    """
+    now = time.time() if now is None else now
+    conn.zadd(SCHEDULE_KEY, {key: now + COOLDOWN_SECONDS})
+    logger.info(f"Deferred protected branch sync {key} for {COOLDOWN_SECONDS}s")
+
+
+def finish_protected_sync(conn, key: str, handled_sha: str, now=None) -> bool:
+    """
+    Worker side: ``handled_sha`` was synced (or never can be). Drop the entry,
+    unless a newer push arrived meanwhile, in which case it is due right away.
+
+    Returns True if the entry was rescheduled for a newer commit.
+    """
+    now = time.time() if now is None else now
+    with conn.pipeline() as pipe:
+        while True:
+            try:
+                pipe.watch(DATA_KEY)
+                raw = pipe.hget(DATA_KEY, key)
+                newer = raw is not None and json.loads(raw)["sha"] != handled_sha
+                pipe.multi()
+                if newer:
+                    pipe.zadd(SCHEDULE_KEY, {key: now})
+                else:
+                    pipe.zrem(SCHEDULE_KEY, key)
+                    pipe.hdel(DATA_KEY, key)
+                pipe.execute()
+                return newer
+            except WatchError:
+                continue
 
 
 def is_bot(login: str) -> bool:
